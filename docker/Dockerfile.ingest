@@ -1,0 +1,139 @@
+# Build stage
+FROM alpine:edge AS builder
+
+# Enable edge/community repos for full access to packages like gRPC, OpenCV, etc.
+RUN echo "http://dl-cdn.alpinelinux.org/alpine/edge/community" >> /etc/apk/repositories \
+ && echo "http://dl-cdn.alpinelinux.org/alpine/edge/main" >> /etc/apk/repositories
+
+# 1. Install Core Build Tools and Dependencies
+RUN apk update && \
+    apk add --no-cache \
+    build-base \
+    cmake \
+    git \
+    pkgconf \
+    bash \
+    grpc-dev \
+    protobuf-dev \
+    grpc-plugins \
+    opencv-dev \
+    ffmpeg-dev \
+    mongo-c-driver-dev \
+    mongo-c-driver-static \
+    libstdc++ \
+    linux-headers \
+    openssl-dev \
+    curl-dev \
+    zstd-dev \
+    icu-dev \
+    && rm -rf /var/cache/apk/*
+
+# 2. Build MongoDB C++ Driver from Source (Required for mongocxx/bsoncxx)
+RUN git clone https://github.com/mongodb/mongo-cxx-driver.git \
+    --branch releases/v3.10 \
+    --depth 1 && \
+    cd mongo-cxx-driver && \
+    mkdir -p build && \
+    cd build && \
+    cmake .. \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/usr/local \
+        -DBUILD_SHARED_LIBS=ON \
+        -DENABLE_STATIC=OFF \
+        -DCMAKE_CXX_STANDARD=17 && \
+    cmake --build . --target install -j$(nproc) && \
+    cd ../.. && \
+    rm -rf mongo-cxx-driver
+
+# Copy nlohmann/json header
+COPY docker/json.hpp /usr/include/nlohmann/json.hpp
+
+# Set Working Directory and Copy Sources
+WORKDIR /app
+
+# Copy source code and CMake configuration
+COPY ingest/ ./ingest/
+COPY management/ ./management/
+COPY proto/VideoStreamTransfer.proto ./
+COPY cmake/CMakeLists.ingest ./ingest/CMakeLists.txt
+#COPY docker/simple_ingest_server.cpp ./ingest/
+RUN rm -rf ./ingest/build
+
+# Copy test video files directory
+COPY ingest/test_video_files/ ./ingest/test_video_files/
+
+# Generate Protobuf Files
+RUN protoc --cpp_out=. --grpc_out=. --plugin=protoc-gen-grpc=`which grpc_cpp_plugin` VideoStreamTransfer.proto
+
+# Copy the newly generated protobuf files to the ingest directory
+RUN cp VideoStreamTransfer.pb.cc VideoStreamTransfer.pb.h VideoStreamTransfer.grpc.pb.cc VideoStreamTransfer.grpc.pb.h ./ingest/
+
+# Build Application
+WORKDIR /app/ingest
+RUN mkdir -p build && \
+    cd build && \
+    cmake .. \
+        -G "Unix Makefiles" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DBUILD_SHARED_LIBS=ON && \
+    make -j$(nproc)
+
+
+# Stage 2: Production image
+FROM alpine:edge
+
+# Enable edge/community repos
+RUN echo "http://dl-cdn.alpinelinux.org/alpine/edge/community" >> /etc/apk/repositories \
+ && echo "http://dl-cdn.alpinelinux.org/alpine/edge/main" >> /etc/apk/repositories
+
+# 1. Install Runtime Dependencies
+RUN apk update && \
+    apk add --no-cache \
+    bash \
+    libstdc++ \
+    libgcc \
+    curl \
+    protobuf \
+    grpc \
+    grpc-cpp \
+    ffmpeg-libs \
+    opencv \
+    libopencv_aruco \
+    mongo-c-driver \
+    openssl \
+    ca-certificates \
+    abseil-cpp \
+    c-ares \
+    re2 \
+    zstd-libs \
+    icu-libs \
+    && rm -rf /var/cache/apk/*
+
+# 2. Copy MongoDB C++ driver libraries (mongocxx/bsoncxx) from builder stage
+COPY --from=builder /usr/local/lib/libmongocxx.so* /usr/local/lib/
+COPY --from=builder /usr/local/lib/libbsoncxx.so* /usr/local/lib/
+
+# Update library cache to recognize /usr/local/lib
+RUN ldconfig /usr/local/lib || true
+
+# 3. Copy built application
+COPY --from=builder /app/ingest/build/video_ingest /usr/local/bin/
+
+# 4. Copy test video files from builder stage
+COPY --from=builder /app/ingest/test_video_files/ /app/ingest/test_video_files/
+
+# 5. Create app user and setup directories
+RUN adduser -D -u 1000 appuser
+# Set permissions
+RUN chown -R appuser:appuser /usr/local/bin/video_ingest /app/ingest/test_video_files/
+
+USER appuser
+WORKDIR /app
+
+# Expose port and define entry point
+EXPOSE 8080
+
+HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
+    CMD curl -f http://localhost:8080/health || exit 1
+
+CMD ["/usr/local/bin/video_ingest"]

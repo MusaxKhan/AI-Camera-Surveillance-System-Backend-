@@ -1,0 +1,91 @@
+syntax = "proto3";
+
+package VideoStreamTransfer;
+
+// Frame chunk for streaming video data
+message FrameChunk {
+  bytes frame_data = 1;
+  int64 timestamp = 2;
+  int32 sequence_number = 3;
+  int32 frame_number = 4;      // Frame number within the stream
+  bool is_key_frame = 5;
+  string stream_id = 6;
+  string camera_id = 7;        // Camera identifier
+  string store_id = 8;         // Store identifier
+  int32 width = 9;
+  int32 height = 10;
+  string codec = 11;
+}
+
+// Control message for stream management
+message StreamControl {
+  string stream_id = 1;
+  string store_id = 2;         // Store identifier
+  enum Action {
+    START = 0;
+    STOP = 1;
+    PAUSE = 2;
+    RESUME = 3;
+  }
+  Action action = 3;
+  map<string, string> parameters = 4;
+}
+
+// Response for control operations
+message ControlResponse {
+  bool success = 1;
+  string message = 2;
+  string stream_id = 3;
+}
+
+// Stream status information
+message StreamStatus {
+  string stream_id = 1;
+  string store_id = 2;         // Store identifier
+  bool is_active = 3;
+  int64 frame_count = 4;
+  double fps = 5;
+  int64 start_time = 6;
+  map<string, string> metadata = 7;
+}
+
+// Empty message for simple requests
+message Empty {}
+
+// Frame response for video streaming
+message FrameResponse {
+  bytes frame_bytes = 1; // JPEG encoded frame
+  int32 frame_number = 2;
+  string camera_id = 3;  // Camera identifier
+  string store_id = 4;   // Store identifier
+}
+
+
+
+// Frame streaming service
+service FrameStream {
+  // Bidirectional streaming for video frames
+  rpc StreamFrames(stream FrameChunk) returns (stream FrameChunk);
+  
+  // Unidirectional streaming from sender to receiver
+  rpc SendFrames(stream FrameChunk) returns (ControlResponse);
+}
+
+// Control service for stream management
+service StreamController {
+  // Control stream operations
+  rpc ControlStream(StreamControl) returns (ControlResponse);
+  
+  // Get stream status
+  rpc GetStreamStatus(StreamControl) returns (StreamStatus);
+  
+  // List all active streams
+  rpc ListStreams(StreamControl) returns (stream StreamStatus);
+}
+
+// Video streaming service for frame retrieval
+service VideoStreamService {
+  // Get the next available frame
+  rpc GetNextFrame(Empty) returns (FrameResponse);
+}
+

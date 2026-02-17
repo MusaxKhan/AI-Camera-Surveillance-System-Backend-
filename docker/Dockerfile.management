@@ -1,0 +1,205 @@
+# Build stage
+FROM alpine:edge AS builder
+
+# Enable edge/community repos
+RUN echo "http://dl-cdn.alpinelinux.org/alpine/edge/community" >> /etc/apk/repositories \
+ && echo "http://dl-cdn.alpinelinux.org/alpine/edge/main" >> /etc/apk/repositories
+
+# Install build tools and dependencies
+RUN apk update && apk add --no-cache \
+    build-base \
+    cmake \
+    make \
+    git \
+    bash \
+    curl \
+    python3 \
+    protobuf \
+    protobuf-dev \
+    protoc \
+    grpc \
+    grpc-dev \
+    grpc-plugins \
+    curl-dev \
+    libstdc++ \
+    linux-headers \
+    google-cloud-cpp-dev \
+    abseil-cpp-dev \
+    crc32c-dev \
+    nlohmann-json \
+    zstd-dev \
+    icu-dev \
+    openssl \
+    openssl-dev \
+    c-ares-dev \
+    re2-dev \
+    mongo-c-driver-dev \
+    mongo-c-driver-static \
+    opencv-dev \
+    && rm -rf /var/cache/apk/*
+
+# Build MongoDB C++ Driver from source
+RUN git clone https://github.com/mongodb/mongo-cxx-driver.git \
+    --branch releases/v3.10 \
+    --depth 1 && \
+    cd mongo-cxx-driver && \
+    mkdir -p build && \
+    cd build && \
+    cmake .. \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/usr/local \
+        -DBUILD_SHARED_LIBS=ON \
+        -DENABLE_STATIC=OFF \
+        -DCMAKE_CXX_STANDARD=17 && \
+    cmake --build . --target install -j$(nproc) && \
+    cd ../.. && \
+    rm -rf mongo-cxx-driver
+
+# Copy nlohmann/json header manually (if needed)
+RUN mkdir -p /usr/include/nlohmann
+COPY docker/json.hpp /usr/include/nlohmann/json.hpp
+
+# Install ASIO (required by Crow framework)
+RUN git clone --depth 1 https://github.com/chriskohlhoff/asio.git /tmp/asio && \
+    mkdir -p /usr/local/include && \
+    # Check ASIO structure
+    echo "=== ASIO structure ===" && \
+    ls -la /tmp/asio/ 2>/dev/null | head -5 && \
+    ls -la /tmp/asio/asio/include/ 2>/dev/null | head -5 || \
+    ls -la /tmp/asio/include/ 2>/dev/null | head -5 || \
+    find /tmp/asio -name "asio.hpp" -type f | head -3 && \
+    # Copy ASIO - try different possible structures
+    (if [ -d /tmp/asio/asio/include ]; then \
+        cp -r /tmp/asio/asio/include/asio /usr/local/include/ && \
+        (test -f /tmp/asio/asio/include/asio.hpp && cp /tmp/asio/asio/include/asio.hpp /usr/local/include/ || true); \
+    elif [ -d /tmp/asio/include ]; then \
+        cp -r /tmp/asio/include/asio /usr/local/include/ && \
+        (test -f /tmp/asio/include/asio.hpp && cp /tmp/asio/include/asio.hpp /usr/local/include/ || true); \
+    else \
+        find /tmp/asio -type d -name "asio" | head -1 | xargs -I {} cp -r {}/include/asio /usr/local/include/ 2>/dev/null || true; \
+    fi) && \
+    # Verify installation
+    (test -d /usr/local/include/asio && echo "✓ ASIO directory found" || echo "✗ ASIO directory NOT found") && \
+    (test -f /usr/local/include/asio.hpp && echo "✓ asio.hpp found" || echo "⚠ asio.hpp not found (may be in asio/ subdirectory)") && \
+    rm -rf /tmp/asio
+
+# Install Crow framework (header-only)
+RUN git clone https://github.com/CrowCpp/Crow.git /tmp/crow && \
+    mkdir -p /usr/local/include && \
+    cp -r /tmp/crow/include/* /usr/local/include/ && \
+    (test -f /usr/local/include/crow.h && echo "✓ crow.h found" || echo "✗ crow.h NOT found") && \
+    rm -rf /tmp/crow
+
+# Set working directory
+WORKDIR /app
+
+# Copy source code and clean build artifacts
+COPY management/ ./management/
+COPY proto/VideoStreamTransfer.proto ./
+COPY proto/RecordingControl.proto ./
+RUN rm -rf ./management/build
+
+# Generate protobuf files
+RUN protoc --cpp_out=. --grpc_out=. --plugin=protoc-gen-grpc=`which grpc_cpp_plugin` VideoStreamTransfer.proto
+RUN protoc --cpp_out=. --grpc_out=. --plugin=protoc-gen-grpc=`which grpc_cpp_plugin` RecordingControl.proto
+
+# Copy generated protobuf files to management directory
+RUN cp VideoStreamTransfer.pb.cc VideoStreamTransfer.pb.h \
+       VideoStreamTransfer.grpc.pb.cc VideoStreamTransfer.grpc.pb.h \
+       RecordingControl.pb.cc RecordingControl.pb.h \
+       RecordingControl.grpc.pb.cc RecordingControl.grpc.pb.h \
+       ./management/
+
+# Copy Linux-optimized CMakeLists.txt
+COPY cmake/CMakeLists.management ./management/CMakeLists.txt
+
+# Debug: Check Google Cloud C++ installation
+RUN echo "=== Checking Google Cloud C++ installation ===" && \
+    echo "--- Package contents ---" && \
+    apk info -L google-cloud-cpp-dev 2>/dev/null | grep -E "(include|\.pc)" | head -20 || true && \
+    echo "--- Header locations ---" && \
+    find /usr/include /usr/local/include -name "*google*" -o -name "*storage*" 2>/dev/null | grep -v "\.so" | head -20 || true && \
+    echo "--- pkg-config files ---" && \
+    ls -la /usr/lib/pkgconfig/*google* 2>/dev/null || true && \
+    echo "--- CMake config files ---" && \
+    find /usr -name "*google*.cmake" 2>/dev/null | head -10 || true
+
+# Build the application
+WORKDIR /app/management
+RUN mkdir -p build && \
+    cd build && \
+    PKG_CONFIG_PATH=/usr/lib/pkgconfig:/usr/local/lib/pkgconfig \
+    cmake .. \
+        -G "Unix Makefiles" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DENABLE_OPENCV=ON \
+        -DBUILD_SHARED_LIBS=ON \
+        -DCMAKE_PREFIX_PATH="/usr;/usr/local" \
+        -DCMAKE_MODULE_PATH="/usr/lib/cmake;/usr/share/cmake/Modules" && \
+    make -j$(nproc) VERBOSE=1
+
+# Debug: Check binary dependencies
+RUN echo "=== Required libraries ===" && \
+    ldd build/video_management || true
+
+# --- Stage 2: Production image ---
+FROM alpine:edge
+
+# Enable edge/community repos
+RUN echo "http://dl-cdn.alpinelinux.org/alpine/edge/community" >> /etc/apk/repositories \
+ && echo "http://dl-cdn.alpinelinux.org/alpine/edge/main" >> /etc/apk/repositories
+
+# Install runtime dependencies
+RUN apk update && apk add --no-cache \
+    bash \
+    libstdc++ \
+    libgcc \
+    curl \
+    protobuf \
+    grpc \
+    grpc-cpp \
+    google-cloud-cpp \
+    google-cloud-cpp-storage \
+    icu-libs \
+    zstd-libs \
+    openssl \
+    ca-certificates \
+    abseil-cpp \
+    c-ares \
+    re2 \
+    crc32c \
+    mongo-c-driver \
+    opencv \
+    libopencv_aruco \
+    && rm -rf /var/cache/apk/*
+
+# Copy MongoDB C++ driver libraries and headers from builder
+COPY --from=builder /usr/local/lib/libmongocxx.so* /usr/local/lib/
+COPY --from=builder /usr/local/lib/libbsoncxx.so* /usr/local/lib/
+COPY --from=builder /usr/local/include/mongocxx /usr/local/include/mongocxx
+COPY --from=builder /usr/local/include/bsoncxx /usr/local/include/bsoncxx
+
+# Update library cache
+RUN ldconfig /usr/local/lib || true
+
+# Copy nlohmann/json header
+COPY docker/json.hpp /usr/include/nlohmann/json.hpp
+
+# Copy built application and generated files
+COPY --from=builder /app/management/build/video_management /app/
+COPY --from=builder /app/management/VideoStreamTransfer.pb.* /app/
+COPY --from=builder /app/management/VideoStreamTransfer.grpc.pb.* /app/
+
+# Create app user and setup directories
+RUN adduser -D -u 1000 appuser && \
+    mkdir -p /app/recordings /app/logs /app/temp && \
+    chown -R appuser:appuser /app
+
+USER appuser
+WORKDIR /app
+EXPOSE 8080
+
+HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
+    CMD curl -f http://localhost:8080/health || exit 1
+
+CMD ["./video_management"]

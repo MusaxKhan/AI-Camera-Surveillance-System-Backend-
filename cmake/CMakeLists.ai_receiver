@@ -1,0 +1,148 @@
+cmake_minimum_required(VERSION 3.20)
+project(AIModelReceiver LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+# Option to disable OpenCV
+option(ENABLE_OPENCV "Enable OpenCV support" ON)
+
+# Disable experimental gRPC APIs
+add_compile_definitions(GRPC_DISABLE_EXPERIMENTAL_API=1)
+
+# Dependencies - Find gRPC first (it will find Protobuf automatically)
+find_package(gRPC REQUIRED)
+find_package(CURL REQUIRED)
+
+# nlohmann_json - try CONFIG first, fall back to manual include
+find_package(nlohmann_json CONFIG QUIET)
+if(NOT nlohmann_json_FOUND)
+    message(STATUS "nlohmann_json not found via CONFIG, using system headers")
+endif()
+
+# Google Cloud Storage C++ SDK
+find_package(google_cloud_cpp_storage CONFIG QUIET)
+if(NOT google_cloud_cpp_storage_FOUND)
+    find_package(google-cloud-cpp CONFIG QUIET)
+endif()
+
+# MongoDB C driver (for config loader)
+find_package(mongocxx CONFIG QUIET)
+find_package(bsoncxx CONFIG QUIET)
+find_package(libmongoc-1.0 CONFIG QUIET)
+find_package(libbson-1.0 CONFIG QUIET)
+
+# OpenCV - optional
+set(OPENCV_AVAILABLE FALSE)
+if(ENABLE_OPENCV)
+    find_package(OpenCV QUIET)
+    if(OpenCV_FOUND)
+        set(OPENCV_AVAILABLE TRUE)
+        message(STATUS "✅ OpenCV found: ${OpenCV_VERSION}")
+    else()
+        message(WARNING "⚠️  OpenCV not found - video recording will create dummy files")
+    endif()
+else()
+    message(STATUS "OpenCV support disabled via ENABLE_OPENCV=OFF")
+endif()
+
+# Pre-generated proto sources
+set(PROTO_SRCS 
+    ${CMAKE_CURRENT_SOURCE_DIR}/AIModelStreamTransfer.pb.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/AIModelStreamTransfer.grpc.pb.cc
+)
+set(PROTO_HDRS 
+    ${CMAKE_CURRENT_SOURCE_DIR}/AIModelStreamTransfer.pb.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/AIModelStreamTransfer.grpc.pb.h
+)
+
+# Includes
+include_directories(
+    ${CMAKE_CURRENT_BINARY_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../management
+)
+
+if(OPENCV_AVAILABLE)
+    include_directories(${OpenCV_INCLUDE_DIRS})
+endif()
+
+# Main executable sources
+set(SOURCES
+    main.cpp
+    ai_model_stream_service.cpp
+    ../management/recording_config.cpp
+    ../management/config_loader.cpp
+    ../management/frame_buffer_pool.cpp
+    ${PROTO_SRCS}
+)
+
+# Add OpenCV-dependent files only if OpenCV is available
+if(OPENCV_AVAILABLE)
+    list(APPEND SOURCES
+        ../management/frame_recorder.cpp
+        ../management/video_encoder.cpp
+    )
+endif()
+
+add_executable(ai_model_receiver ${SOURCES})
+
+# Compile definitions
+target_compile_definitions(ai_model_receiver
+    PRIVATE
+        GRPC_DISABLE_EXPERIMENTAL_API=1
+)
+
+if(OPENCV_AVAILABLE)
+    target_compile_definitions(ai_model_receiver PRIVATE OPENCV_AVAILABLE=1)
+endif()
+
+# Link libraries - protobuf will be linked automatically via gRPC
+target_link_libraries(ai_model_receiver
+    PRIVATE
+        gRPC::grpc++
+        gRPC::grpc++_reflection
+        CURL::libcurl
+        pthread
+)
+
+# Add nlohmann_json if found
+if(nlohmann_json_FOUND)
+    target_link_libraries(ai_model_receiver PRIVATE nlohmann_json::nlohmann_json)
+endif()
+
+# Add MongoDB if found
+if(mongocxx_FOUND AND bsoncxx_FOUND)
+    target_link_libraries(ai_model_receiver 
+        PRIVATE
+            mongo::mongocxx_shared
+            mongo::bsoncxx_shared
+    )
+    if(libmongoc-1.0_FOUND AND libbson-1.0_FOUND)
+        target_link_libraries(ai_model_receiver 
+            PRIVATE
+                mongo::mongoc_shared
+                mongo::bson_shared
+        )
+    endif()
+endif()
+
+# Add OpenCV if found
+if(OPENCV_AVAILABLE)
+    target_link_libraries(ai_model_receiver PRIVATE ${OpenCV_LIBS})
+endif()
+
+# Link Google Cloud Storage if available
+if(google_cloud_cpp_storage_FOUND)
+    target_link_libraries(ai_model_receiver PRIVATE google-cloud-cpp::storage)
+    target_compile_definitions(ai_model_receiver PRIVATE GOOGLE_CLOUD_CPP_AVAILABLE=1)
+    message(STATUS "✅ GCS SDK found: google_cloud_cpp_storage")
+elseif(google-cloud-cpp_FOUND)
+    target_link_libraries(ai_model_receiver PRIVATE google-cloud-cpp::storage)
+    target_compile_definitions(ai_model_receiver PRIVATE GOOGLE_CLOUD_CPP_AVAILABLE=1)
+    message(STATUS "✅ GCS SDK found: google-cloud-cpp")
+endif()
+
+message(STATUS "Build configuration complete")
+message(STATUS "OpenCV support: ${OPENCV_AVAILABLE}")

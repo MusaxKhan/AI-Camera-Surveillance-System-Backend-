@@ -1,0 +1,106 @@
+# Build stage.
+FROM alpine:edge AS builder
+
+# Set environment variables for non-interactive commands
+ENV TZ=UTC
+
+# Install build dependencies
+RUN apk update && apk add --no-cache \
+    build-base \
+    cmake \
+    git \
+    pkgconf \
+    protobuf-dev \
+    grpc-dev \
+    grpc-plugins \
+    opencv-dev \
+    g++ \
+    make \
+    curl-dev \
+    google-cloud-cpp-dev \
+    abseil-cpp-dev \
+    crc32c-dev \
+    zstd-dev \
+    icu-dev \
+    openssl \
+    openssl-dev \
+    c-ares-dev \
+    re2-dev \
+    && rm -rf /var/cache/apk/*
+
+# Set working directory
+WORKDIR /app
+
+# Copy source code (excluding build directories)
+COPY stream/ ./stream/
+RUN rm -rf ./stream/build
+COPY management/ ./management/
+COPY proto/VideoStreamTransfer.proto ./
+COPY proto/RecordingControl.proto ./
+
+# Generate protobuf files
+RUN protoc --cpp_out=. --grpc_out=. --plugin=protoc-gen-grpc=/usr/bin/grpc_cpp_plugin VideoStreamTransfer.proto
+RUN protoc --cpp_out=. --grpc_out=. --plugin=protoc-gen-grpc=/usr/bin/grpc_cpp_plugin RecordingControl.proto
+
+# Copy the newly generated protobuf files to the stream directory
+RUN cp VideoStreamTransfer.pb.cc VideoStreamTransfer.pb.h VideoStreamTransfer.grpc.pb.cc VideoStreamTransfer.grpc.pb.h ./stream/
+RUN cp RecordingControl.pb.cc RecordingControl.pb.h RecordingControl.grpc.pb.cc RecordingControl.grpc.pb.h ./stream/
+
+# Copy Linux-optimized CMakeLists.txt
+COPY cmake/CMakeLists.stream ./stream/CMakeLists.txt
+
+# Build the application
+WORKDIR /app/stream
+RUN mkdir -p build && cd build && \
+    cmake .. -DCMAKE_BUILD_TYPE=Release && \
+    make -j$(nproc)
+
+# Production stage
+FROM alpine:edge
+
+# Set environment variables
+ENV TZ=UTC
+
+# Install runtime dependencies using apk
+RUN apk update && apk add --no-cache \
+    libprotobuf \
+    libgrpc \
+    opencv \
+    curl \
+    libopencv_aruco \
+    grpc-cpp \
+    google-cloud-cpp \
+    google-cloud-cpp-storage \
+    icu-libs \
+    zstd-libs \
+    openssl \
+    ca-certificates \
+    abseil-cpp \
+    c-ares \
+    re2 \
+    crc32c \
+    && rm -rf /var/cache/apk/*
+
+# Create app user
+RUN adduser -D -u 1000 appuser
+
+# Copy built application and generated protobuf/grpc files
+COPY --from=builder /app/stream/build/stream_server /app/
+
+# Set permissions
+RUN chown -R appuser:appuser /app
+USER appuser
+
+# Set working directory
+WORKDIR /app
+
+# Expose port
+EXPOSE 8080
+EXPOSE 50051
+
+# Health check
+HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
+    CMD curl -f http://localhost:8080/health || exit 1
+
+# Run the application (gRPC server on port 50051, HTTP health check on 8080 if needed)
+CMD ["./stream_server"]

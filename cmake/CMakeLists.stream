@@ -1,0 +1,158 @@
+cmake_minimum_required(VERSION 3.16)
+project(SimpleStreamServer CXX) # Specify CXX language
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# Find required packages
+# Alpine Edge package names for build dependencies were:
+# opencv-dev, protobuf-dev, grpc-dev, pkgconfig
+
+# 1. PKG-CONFIG (Required for GRPC and PROTOBUF if no CMake config file exists)
+find_package(PkgConfig REQUIRED)
+
+# 1.5. Find Google Cloud Storage C++ SDK
+set(GOOGLE_CLOUD_CPP_FOUND FALSE)
+
+# Try to find via pkg-config (most reliable for Alpine)
+if(PKG_CONFIG_FOUND)
+    pkg_check_modules(STORAGE google_cloud_cpp_storage)
+    if(STORAGE_FOUND)
+        set(GOOGLE_CLOUD_CPP_FOUND TRUE)
+        message(STATUS "Google Cloud Storage found via pkg-config")
+        message(STATUS "  Include dirs: ${STORAGE_INCLUDE_DIRS}")
+        message(STATUS "  Libraries: ${STORAGE_LIBRARIES}")
+        message(STATUS "  Library dirs: ${STORAGE_LIBRARY_DIRS}")
+    endif()
+endif()
+
+# Method 2: Try CMake config files
+if(NOT GOOGLE_CLOUD_CPP_FOUND)
+    find_package(google_cloud_cpp_storage QUIET)
+    if(google_cloud_cpp_storage_FOUND)
+        set(GOOGLE_CLOUD_CPP_FOUND TRUE)
+        message(STATUS "Google Cloud Storage found via CMake config")
+    endif()
+endif()
+
+# Final status and configuration
+if(GOOGLE_CLOUD_CPP_FOUND)
+    message(STATUS "Google Cloud Storage: ENABLED")
+else()
+    message(WARNING "=================================================================")
+    message(WARNING "Google Cloud Storage C++ SDK NOT FOUND")
+    message(WARNING "GCS features will be DISABLED")
+    message(WARNING "=================================================================")
+endif()
+
+# 2. Find GRPC and PROTOBUF using pkg-config
+# This is generally robust and works well with Alpine's standard package installation.
+pkg_check_modules(GRPC REQUIRED grpc++)
+pkg_check_modules(PROTOBUF REQUIRED protobuf)
+
+# 3. Find OpenCV
+# FindPackage for OpenCV is standard and should work as long as opencv-dev is installed.
+find_package(OpenCV REQUIRED)
+
+# Define OPENCV_AVAILABLE for recording_config.cpp
+# Since OpenCV is REQUIRED, it should always be found, but we check anyway
+if(OpenCV_FOUND)
+    message(STATUS "✅ OpenCV found: ${OpenCV_VERSION}")
+    message(STATUS "OpenCV support: ENABLED")
+    message(STATUS "OpenCV include dirs: ${OpenCV_INCLUDE_DIRS}")
+    message(STATUS "OpenCV libraries: ${OpenCV_LIBS}")
+else()
+    message(FATAL_ERROR "⚠️  OpenCV not found - frame recording requires OpenCV")
+endif()
+
+# 4. Find CURL (required for config_loader)
+find_package(CURL REQUIRED)
+
+# Use pre-generated protobuf files (copied to current directory)
+set(PROTO_SRCS
+    # Add the generated source files to the executable's source list
+    ${CMAKE_CURRENT_SOURCE_DIR}/VideoStreamTransfer.pb.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/VideoStreamTransfer.grpc.pb.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/RecordingControl.pb.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/RecordingControl.grpc.pb.cc
+)
+# Note: PROTO_HDRS are header files and don't need to be in add_executable
+
+# Include directories
+# We will use target_include_directories and target_link_libraries for better practice.
+# Keep the current source/binary directories for self-reference
+include_directories(${CMAKE_CURRENT_BINARY_DIR})
+include_directories(${CMAKE_CURRENT_SOURCE_DIR})
+# Removed include_directories(${OpenCV_INCLUDE_DIRS}) and used target_link_libraries below.
+# Removed include_directories(${CMAKE_CURRENT_SOURCE_DIR}/..)
+
+# Add GCS include directories if found
+if(GOOGLE_CLOUD_CPP_FOUND AND STORAGE_INCLUDE_DIRS)
+    include_directories(${STORAGE_INCLUDE_DIRS})
+endif()
+
+# Create executable from main.cpp ( gRPC server )
+add_executable(stream_server
+     main.cpp
+     frame_stream_service.cpp
+     stream_controller_service.cpp
+     recording_controller_service.cpp
+     frame_buffer.cpp
+     frame_pool.cpp
+     optimized_frame_buffer.cpp
+     stream_manager.cpp
+     ../management/recording_config.cpp
+     ../management/frame_recorder.cpp
+     ../management/video_encoder.cpp
+     ../management/config_loader.cpp
+     ${PROTO_SRCS}
+)
+
+# Link libraries and set include directories (Modern and cleaner approach)
+target_link_libraries(stream_server PRIVATE
+    # Link against required runtime libraries:
+    pthread
+    ${OpenCV_LIBS} # Link OpenCV components
+    ${GRPC_LDFLAGS} # Link gRPC libraries (from pkg-config)
+    ${PROTOBUF_LDFLAGS} # Link Protobuf libraries (from pkg-config)
+    gpr # gRPC core library (for reflection plugin)
+    address_sorting # gRPC address sorting (for reflection plugin)
+    grpc++_reflection # gRPC reflection plugin library
+    ${CURL_LIBRARIES} # CURL library (for config_loader HTTP requests)
+)
+
+# Link Google Cloud Storage if available
+if(GOOGLE_CLOUD_CPP_FOUND)
+    if(TARGET google_cloud_cpp::storage)
+        # CMake target exists
+        target_link_libraries(stream_server PRIVATE google_cloud_cpp::storage)
+        message(STATUS "Linking: google_cloud_cpp::storage (target)")
+    elseif(STORAGE_LIBRARIES)
+        # pkg-config found libraries
+        target_link_libraries(stream_server PRIVATE ${STORAGE_LIBRARIES})
+        if(STORAGE_LIBRARY_DIRS)
+            target_link_directories(stream_server PRIVATE ${STORAGE_LIBRARY_DIRS})
+        endif()
+        message(STATUS "Linking GCS libraries: ${STORAGE_LIBRARIES}")
+    endif()
+endif()
+
+# Set include directories
+# Use PRIVATE/PUBLIC as appropriate. Here, we assume the includes are only needed internally.
+target_include_directories(stream_server PRIVATE
+    ${GRPC_INCLUDE_DIRS} # Includes from pkg-config
+    ${PROTOBUF_INCLUDE_DIRS} # Includes from pkg-config
+    ${OpenCV_INCLUDE_DIRS} # OpenCV includes
+    ${CURL_INCLUDE_DIRS} # CURL includes
+)
+
+# Define preprocessor macros for recording_config.cpp
+# This must be set on the target, not globally, to ensure it's applied
+target_compile_definitions(stream_server PRIVATE OPENCV_AVAILABLE)
+message(STATUS "✓ OPENCV_AVAILABLE preprocessor macro defined for stream_server target")
+
+# Define GOOGLE_CLOUD_CPP_AVAILABLE if GCS is found
+if(GOOGLE_CLOUD_CPP_FOUND)
+    target_compile_definitions(stream_server PRIVATE GOOGLE_CLOUD_CPP_AVAILABLE)
+    message(STATUS "✓ GOOGLE_CLOUD_CPP_AVAILABLE preprocessor macro defined for stream_server target")
+endif()

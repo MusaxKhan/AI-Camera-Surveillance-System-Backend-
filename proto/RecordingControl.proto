@@ -1,0 +1,54 @@
+syntax = "proto3";
+
+package RecordingControl;
+
+// Recording command message
+message RecordingCommand {
+  string camera_id = 1;                    // Required: Camera identifier
+  string stream_type = 2;                  // Optional: "video_stream", "ai_receiver", or "both" (default: "video_stream")
+  string theft_notification_id = 3;        // Optional: Theft notification ID
+  int32 duration_seconds = 4;              // Optional: Recording duration in seconds (default: 30)
+  map<string, string> additional_params = 5; // Optional: Additional parameters
+}
+
+// Recording response message
+message RecordingResponse {
+  bool success = 1;
+  string message = 2;
+  string camera_id = 3;
+  string recording_id = 4;                 // Recording ID if recording was started
+  string stream_type = 5;
+  int32 duration_seconds = 6;
+}
+
+// Recording status message
+message RecordingStatus {
+  string camera_id = 1;
+  bool is_recording = 2;
+  string status = 3;                       // "recording", "not_recording", "recording (X seconds elapsed)"
+  string recording_id = 4;                // Current recording ID if recording
+  string stream_type = 5;
+  int64 start_time = 6;                   // Unix timestamp when recording started
+  int32 elapsed_seconds = 7;              // Seconds elapsed since recording started
+}
+
+// Recording control service
+service RecordingController {
+  // Start recording (unary)
+  rpc StartRecording(RecordingCommand) returns (RecordingResponse);
+  
+  // Stop recording (unary)
+  rpc StopRecording(RecordingCommand) returns (RecordingResponse);
+  
+  // Get recording status (unary)
+  rpc GetRecordingStatus(RecordingCommand) returns (RecordingStatus);
+  
+  // Streaming control - bidirectional streaming for multiple commands
+  // Allows management service to send multiple recording commands over a persistent connection
+  rpc ControlRecordingStream(stream RecordingCommand) returns (stream RecordingResponse);
+  
+  // Get all active recordings (server-side streaming)
+  rpc ListActiveRecordings(RecordingCommand) returns (stream RecordingStatus);
+}
+
+

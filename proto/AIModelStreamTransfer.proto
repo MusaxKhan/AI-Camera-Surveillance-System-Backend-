@@ -1,0 +1,101 @@
+syntax = "proto3";
+
+package AIModelStreamTransfer;
+
+// AI Model Frame chunk for streaming video data with threshold and model information
+message AIModelFrameChunk {
+  bytes frame_data = 1;
+  int64 timestamp = 2;
+  int32 sequence_number = 3;
+  int32 frame_number = 4;      // Frame number within the stream
+  bool is_key_frame = 5;
+  string stream_id = 6;
+  string camera_id = 7;        // Camera identifier
+  string store_id = 8;         // Store identifier
+  int32 width = 9;
+  int32 height = 10;
+  string codec = 11;
+  // AI Model specific fields
+  double threshold_value = 12;  // Threshold value from AI model
+  string model_name = 13;       // Name of the AI model/service
+  map<string, string> model_metadata = 14; // Additional model metadata
+}
+
+// Control message for AI model stream management
+message AIModelStreamControl {
+  string stream_id = 1;
+  string store_id = 2;         // Store identifier
+  string model_name = 3;       // AI model name
+  double threshold_value = 4; // Threshold value
+  enum Action {
+    START = 0;
+    STOP = 1;
+    PAUSE = 2;
+    RESUME = 3;
+  }
+  Action action = 5;
+  map<string, string> parameters = 6;
+}
+
+// Response for control operations
+message AIModelControlResponse {
+  bool success = 1;
+  string message = 2;
+  string stream_id = 3;
+  string model_name = 4;
+}
+
+// AI Model stream status information
+message AIModelStreamStatus {
+  string stream_id = 1;
+  string store_id = 2;         // Store identifier
+  string model_name = 3;       // AI model name
+  double threshold_value = 4;   // Current threshold value
+  bool is_active = 5;
+  int64 frame_count = 6;
+  double fps = 7;
+  int64 start_time = 8;
+  map<string, string> metadata = 9;
+}
+
+// Empty message for simple requests
+message Empty {}
+
+// AI Model Frame response for video streaming
+message AIModelFrameResponse {
+  bytes frame_bytes = 1; // JPEG encoded frame
+  int32 frame_number = 2;
+  string camera_id = 3;  // Camera identifier
+  string store_id = 4;   // Store identifier
+  string model_name = 5; // AI model name
+  double threshold_value = 6; // Threshold value
+}
+
+// AI Model Frame streaming service
+service AIModelFrameStream {
+  // Bidirectional streaming for AI model video frames
+  rpc StreamFrames(stream AIModelFrameChunk) returns (stream AIModelFrameChunk);
+  
+  // Unidirectional streaming from AI model to receiver
+  rpc SendFrames(stream AIModelFrameChunk) returns (AIModelControlResponse);
+}
+
+// Control service for AI model stream management
+service AIModelStreamController {
+  // Control AI model stream operations
+  rpc ControlStream(AIModelStreamControl) returns (AIModelControlResponse);
+  
+  // Get AI model stream status
+  rpc GetStreamStatus(AIModelStreamControl) returns (AIModelStreamStatus);
+  
+  // List all active AI model streams
+  rpc ListStreams(AIModelStreamControl) returns (stream AIModelStreamStatus);
+}
+
+// AI Model Video streaming service for frame retrieval
+service AIModelVideoStreamService {
+  // Get the next available frame from AI model
+  rpc GetNextFrame(Empty) returns (AIModelFrameResponse);
+}
+
+

@@ -1,0 +1,126 @@
+# Stage 1: Build AI Receiver on Alpine (without OpenCV)
+FROM alpine:edge AS builder
+
+# Enable edge/community repos
+RUN echo "http://dl-cdn.alpinelinux.org/alpine/edge/community" >> /etc/apk/repositories \
+ && echo "http://dl-cdn.alpinelinux.org/alpine/edge/main" >> /etc/apk/repositories
+
+# Install build tools and dependencies (excluding OpenCV)
+RUN apk update && apk add --no-cache \
+    build-base \
+    cmake \
+    make \
+    git \
+    bash \
+    curl \
+    python3 \
+    protobuf \
+    protobuf-dev \
+    protoc \
+    grpc \
+    grpc-dev \
+    grpc-plugins \
+    curl-dev \
+    libstdc++ \
+    linux-headers \
+    google-cloud-cpp-storage \
+    zstd-dev \
+    icu-dev \
+    openssl \
+    && rm -rf /var/cache/apk/*
+
+# Copy nlohmann/json header manually
+COPY docker/json.hpp /usr/include/nlohmann/json.hpp
+
+# Set working directory
+WORKDIR /app
+
+# Copy source code
+COPY ai_receiver/ ./ai_receiver/
+COPY proto/AIModelStreamTransfer.proto ./
+COPY management/ ./management/
+
+# Generate protobuf files
+RUN protoc --cpp_out=. --grpc_out=. --plugin=protoc-gen-grpc=`which grpc_cpp_plugin` AIModelStreamTransfer.proto
+
+# Copy generated protobuf files to ai_receiver directory
+RUN cp AIModelStreamTransfer.pb.cc AIModelStreamTransfer.pb.h \
+       AIModelStreamTransfer.grpc.pb.cc AIModelStreamTransfer.grpc.pb.h \
+       ai_receiver/
+
+# Copy Linux-optimized CMakeLists.txt
+COPY cmake/CMakeLists.ai_receiver ./ai_receiver/CMakeLists.txt
+
+# Build the application WITHOUT OpenCV
+WORKDIR /app/ai_receiver
+RUN rm -rf build && \
+    mkdir -p build && \
+    cd build && \
+    cmake .. \
+        -G "Unix Makefiles" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DENABLE_OPENCV=OFF && \
+    make -j$(nproc)
+
+# Debug: Check what libraries the binary needs
+RUN echo "=== Required libraries ===" && \
+    ldd build/ai_model_receiver || true
+
+# Stage 2: Production image
+FROM alpine:edge
+
+# Enable edge/community repos
+RUN echo "http://dl-cdn.alpinelinux.org/alpine/edge/community" >> /etc/apk/repositories \
+ && echo "http://dl-cdn.alpinelinux.org/alpine/edge/main" >> /etc/apk/repositories
+
+# Install runtime dependencies (no OpenCV)
+RUN apk update && apk add --no-cache \
+    bash \
+    libstdc++ \
+    libgcc \
+    curl \
+    protobuf \
+    grpc \
+    grpc-cpp \
+    google-cloud-cpp-storage \
+    icu-libs \
+    zstd-libs \
+    openssl \
+    ca-certificates \
+    abseil-cpp \
+    c-ares \
+    re2 \
+    && rm -rf /var/cache/apk/*
+
+# Copy nlohmann/json header manually
+COPY docker/json.hpp /usr/include/nlohmann/json.hpp
+
+# Copy built application
+COPY --from=builder /app/ai_receiver/build/ai_model_receiver /app/
+
+# Copy protobuf files
+COPY --from=builder /app/ai_receiver/AIModelStreamTransfer.pb.cc /app/
+COPY --from=builder /app/ai_receiver/AIModelStreamTransfer.pb.h /app/
+COPY --from=builder /app/ai_receiver/AIModelStreamTransfer.grpc.pb.cc /app/
+COPY --from=builder /app/ai_receiver/AIModelStreamTransfer.grpc.pb.h /app/
+
+# Verify libraries are available
+RUN echo "=== Checking runtime libraries ===" && \
+    ldd /app/ai_model_receiver
+
+# Create app user and directories with proper permissions
+RUN adduser -D -u 1000 appuser && \
+    mkdir -p /app/recordings /app/logs /app/temp && \
+    chown -R appuser:appuser /app
+
+USER appuser
+
+WORKDIR /app
+EXPOSE 50053 3001
+
+# Health check
+HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
+    CMD curl -f http://localhost:3001/health || exit 1
+
+# Run the application
+CMD ["./ai_model_receiver"]

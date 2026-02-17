@@ -1,0 +1,172 @@
+cmake_minimum_required(VERSION 3.10)
+project(video_management)
+
+# Use C++17 for MongoDB C++ driver compatibility
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# 1. Find standard packages
+find_package(Threads REQUIRED)
+find_package(CURL REQUIRED)
+
+# 1.5. Find Google Cloud Storage C++ SDK
+set(GOOGLE_CLOUD_CPP_FOUND FALSE)
+
+# Try to find via pkg-config (most reliable for Alpine)
+find_package(PkgConfig)
+if(PKG_CONFIG_FOUND)
+    pkg_check_modules(STORAGE google_cloud_cpp_storage)
+    if(STORAGE_FOUND)
+        set(GOOGLE_CLOUD_CPP_FOUND TRUE)
+        message(STATUS "Google Cloud Storage found via pkg-config")
+        message(STATUS "  Include dirs: ${STORAGE_INCLUDE_DIRS}")
+        message(STATUS "  Libraries: ${STORAGE_LIBRARIES}")
+        message(STATUS "  Library dirs: ${STORAGE_LIBRARY_DIRS}")
+    endif()
+endif()
+
+# Method 2: Try CMake config files
+if(NOT GOOGLE_CLOUD_CPP_FOUND)
+    find_package(google_cloud_cpp_storage QUIET)
+    if(google_cloud_cpp_storage_FOUND)
+        set(GOOGLE_CLOUD_CPP_FOUND TRUE)
+        message(STATUS "Google Cloud Storage found via CMake config")
+    endif()
+endif()
+
+# Final status and configuration
+if(GOOGLE_CLOUD_CPP_FOUND)
+    add_definitions(-DGOOGLE_CLOUD_CPP_AVAILABLE)
+    message(STATUS "Google Cloud Storage: ENABLED")
+else()
+    message(WARNING "=================================================================")
+    message(WARNING "Google Cloud Storage C++ SDK NOT FOUND")
+    message(WARNING "GCS features will be DISABLED")
+    message(WARNING "=================================================================")
+endif()
+
+# 2. Find gRPC (which will bring in Protobuf as a dependency)
+# CRITICAL: Do NOT call find_package(Protobuf) before gRPC
+# This causes "targets already defined" errors
+find_package(gRPC REQUIRED)
+message(STATUS "gRPC found - Protobuf is available via gRPC dependencies")
+
+# 2.5. Find OpenCV (optional, for video recording)
+option(ENABLE_OPENCV "Enable OpenCV support for video recording" ON)
+set(OPENCV_AVAILABLE FALSE)
+if(ENABLE_OPENCV)
+    find_package(OpenCV QUIET)
+    if(OpenCV_FOUND)
+        set(OPENCV_AVAILABLE TRUE)
+        message(STATUS "✅ OpenCV found: ${OpenCV_VERSION}")
+        add_definitions(-DOPENCV_AVAILABLE=1)
+    else()
+        message(WARNING "⚠️  OpenCV not found - video recording will create dummy files")
+    endif()
+else()
+    message(STATUS "OpenCV support disabled via ENABLE_OPENCV=OFF")
+endif()
+
+# 3. Find MongoDB C and C++ Drivers
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(LIBMONGOC REQUIRED libmongoc-1.0)
+pkg_check_modules(LIBBSON REQUIRED libbson-1.0)
+
+find_package(mongocxx REQUIRED)
+find_package(bsoncxx REQUIRED)
+
+# 4. Include Directories
+include_directories(
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CURL_INCLUDE_DIRS}
+    ${LIBMONGOC_INCLUDE_DIRS}
+    ${LIBBSON_INCLUDE_DIRS}
+    /usr/local/include
+    /usr/local/include/mongocxx/v_noabi
+    /usr/local/include/bsoncxx/v_noabi
+    /usr/include
+)
+
+# Add OpenCV includes if available
+if(OPENCV_AVAILABLE)
+    include_directories(${OpenCV_INCLUDE_DIRS})
+endif()
+
+# Add GCS include directories if found
+if(GOOGLE_CLOUD_CPP_FOUND AND STORAGE_INCLUDE_DIRS)
+    include_directories(${STORAGE_INCLUDE_DIRS})
+endif()
+
+# 5. Define Executable
+set(MANAGEMENT_SOURCES
+    main.cpp
+    api_controller.cpp
+    stream_controller.cpp
+    recording_controller_client.cpp
+    mongodb_client.cpp
+    web_service_client.cpp
+    security_middleware.cpp
+    config_loader.cpp
+    recording_config.cpp
+    frame_stream_service.cpp
+    VideoStreamTransfer.pb.cc
+    VideoStreamTransfer.grpc.pb.cc
+    RecordingControl.pb.cc
+    RecordingControl.grpc.pb.cc
+)
+
+# Add OpenCV-dependent files only if OpenCV is available
+if(OPENCV_AVAILABLE)
+    list(APPEND MANAGEMENT_SOURCES
+        frame_recorder.cpp
+        video_encoder.cpp
+    )
+    message(STATUS "Including OpenCV-dependent files: frame_recorder.cpp, video_encoder.cpp")
+else()
+    message(STATUS "Skipping OpenCV-dependent files (OpenCV not available)")
+endif()
+
+add_executable(video_management ${MANAGEMENT_SOURCES})
+
+# 6. Link Libraries
+target_link_libraries(video_management
+    PRIVATE
+    mongo::mongocxx_shared
+    mongo::bsoncxx_shared
+    ${LIBMONGOC_LIBRARIES}
+    ${LIBBSON_LIBRARIES}
+    gRPC::grpc++
+    protobuf::libprotobuf
+    ${CURL_LIBRARIES}
+    Threads::Threads
+    dl
+)
+
+# Link OpenCV if available
+if(OPENCV_AVAILABLE)
+    target_link_libraries(video_management PRIVATE ${OpenCV_LIBS})
+    target_compile_definitions(video_management PRIVATE OPENCV_AVAILABLE=1)
+    message(STATUS "Linking OpenCV libraries: ${OpenCV_LIBS}")
+    message(STATUS "OpenCV support: ENABLED")
+else()
+    message(STATUS "OpenCV support: DISABLED")
+endif()
+
+# Link Google Cloud Storage if available
+if(GOOGLE_CLOUD_CPP_FOUND)
+    if(TARGET google_cloud_cpp::storage)
+        # CMake target exists
+        target_link_libraries(video_management PRIVATE google_cloud_cpp::storage)
+        message(STATUS "Linking: google_cloud_cpp::storage (target)")
+    elseif(STORAGE_LIBRARIES)
+        # pkg-config found libraries
+        target_link_libraries(video_management PRIVATE ${STORAGE_LIBRARIES})
+        if(STORAGE_LIBRARY_DIRS)
+            target_link_directories(video_management PRIVATE ${STORAGE_LIBRARY_DIRS})
+        endif()
+        message(STATUS "Linking GCS libraries: ${STORAGE_LIBRARIES}")
+    endif()
+endif()
+
+# 7. Installation
+install(TARGETS video_management DESTINATION bin)
